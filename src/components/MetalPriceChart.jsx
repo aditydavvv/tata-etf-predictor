@@ -19,6 +19,24 @@ const CACHE_TTL = 3 * 60 * 1000;
  *  `NaN?.toFixed()` still stringifies to "NaN", so test for a real number. */
 const fmtINR = value => (Number.isFinite(value) ? value.toFixed(2) : '—');
 
+const toNumber = value => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const parsed = Number(value.replace(/,/g, ''));
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+};
+
+const fmtVolume = value => {
+  const n = toNumber(value);
+  if (n == null) return '—';
+  if (n >= 1e7) return `${(n / 1e7).toFixed(2)} Cr`;
+  if (n >= 1e5) return `${(n / 1e5).toFixed(2)} L`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+  return String(n);
+};
+
 const TIMEFRAMES = {
   '1W': { range: '5d', interval: '15m' },
   '1M': { range: '1mo', interval: '1d' },
@@ -264,6 +282,13 @@ export default function MetalPriceChart({ etfType = 'tata-silver-etf' }) {
   const chgP = quote?.changePercent ?? liveData?.changePercent ?? (chg != null && prevClose ? (chg / prevClose) * 100 : null);
   const priceSource = quote ? 'price snapshot (Yahoo Finance)' : liveData ? (liveData.source || 'Live Market Data (NSE)') : null;
 
+  // Yahoo occasionally omits `regularMarketVolume`; Groww may be blocked by CORS.
+  // Fall back to the latest daily bar so the chip never silently disappears.
+  const lastHistoryVolume = [...data].reverse().find(d => toNumber(d.volume) != null)?.volume ?? null;
+  const displayVolume = [liveData?.volume, quote?.volume, lastHistoryVolume]
+    .map(toNumber)
+    .find(v => v != null) ?? null;
+
   return (
     <div className="metal-chart-container">
       <div className="chart-header">
@@ -292,7 +317,9 @@ export default function MetalPriceChart({ etfType = 'tata-silver-etf' }) {
           <div className="detail-chip">Low ₹{fmtINR(liveData?.dayLow ?? quote?.dayLow)}</div>
           <div className="detail-chip">Prev ₹{fmtINR(prevClose)}</div>
           <div className="detail-chip">NAV ₹{fmtINR(liveData?.nav)}</div>
-          <div className="detail-chip">Vol {liveData?.volume ?? quote?.volume ?? '—'}</div>
+          <div className="detail-chip" title={displayVolume == null ? 'Volume unavailable' : Number(displayVolume).toLocaleString('en-IN')}>
+            Vol {fmtVolume(displayVolume)}
+          </div>
         </div>
       )}
 

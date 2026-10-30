@@ -32,6 +32,7 @@ async function loadSnapshot() {
         provider: data.provider || null,
         quotes: data.quotes || {},
         history: data.history || {},
+        marketDepth: data.marketDepth || {},
         errors: data.errors || {}
       };
     } catch {
@@ -92,6 +93,16 @@ export function getHistory(symbol) {
 
 export function hasHistory(symbol) {
   return getHistory(symbol).length > 0;
+}
+
+/**
+ * Order-book depth baked into the CI snapshot, or null when the provider did
+ * not return it. Kept server-side because Groww's page is not CORS-readable
+ * from a deployed static bundle.
+ */
+export function getMarketDepth(symbol) {
+  const entry = snapshot?.marketDepth?.[symbol];
+  return entry && typeof entry === 'object' ? entry : null;
 }
 
 /** Tail of a snapshot history series, aligned by index across symbols. */

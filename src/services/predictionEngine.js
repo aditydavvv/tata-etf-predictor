@@ -17,18 +17,20 @@
 
 import { loadSnapshot, getHistory } from './priceSnapshot.js';
 import { computeLivePrediction } from './livePredictionService.js';
-import { globalEvents } from '../data/events.js';
 
-// Keys are versioned. Bumping to v2 discards journals/models seeded before the
-// weight rebalance (which produced one-sided, always-UP rows) and forces a fresh
-// walk-forward backfill under the corrected scoring.
-const JOURNAL_KEY = 'silver-etf-prediction-journal-v2';
-const MODEL_KEY = 'silver-etf-prediction-model-v2';
-const BACKFILL_KEY = 'silver-etf-prediction-backfill-v2';
+// Keys are versioned. Bumping to v3 discards journals scored before the
+// intraday-resolution fix below (older entries could freeze a call against a
+// still-moving same-day bar) and forces a fresh walk-forward backfill.
+const JOURNAL_KEY = 'silver-etf-prediction-journal-v3';
+const MODEL_KEY = 'silver-etf-prediction-model-v3';
+const BACKFILL_KEY = 'silver-etf-prediction-backfill-v3';
 const LEGACY_KEYS = [
   'silver-etf-prediction-journal-v1',
   'silver-etf-prediction-model-v1',
-  'silver-etf-prediction-backfill-v1'
+  'silver-etf-prediction-backfill-v1',
+  'silver-etf-prediction-journal-v2',
+  'silver-etf-prediction-model-v2',
+  'silver-etf-prediction-backfill-v2'
 ];
 
 /** Score -> percent move mapping, mirrored from livePredictionService (band = |score| * 6). */
@@ -85,10 +87,42 @@ function writeJSON(key, value) {
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+/** NSE cash/ETF session close in IST minutes (15:30). */
+const MARKET_CLOSE_IST_MINUTES = 15 * 60 + 30;
+
+function istClock(ms) {
+  const shifted = new Date(ms + IST_OFFSET_MS);
+  return {
+    day: shifted.toISOString().slice(0, 10),
+    minutes: shifted.getUTCHours() * 60 + shifted.getUTCMinutes()
+  };
+}
+
 /** IST calendar day key (YYYY-MM-DD) for a timestamp. */
 export function istDayKey(ms) {
-  const shifted = new Date(ms + 5.5 * 60 * 60 * 1000);
-  return shifted.toISOString().slice(0, 10);
+  return istClock(ms).day;
+}
+
+/**
+ * A daily close is only final once its session has actually ended. The snapshot
+ * contains today's still-forming bar during market hours, so scoring against it
+ * would freeze a prediction on an intraday price. The snapshot's own timestamp
+ * is used for today's bar; any earlier day is already final.
+ */
+function isSessionFinal(day, now, snapshotGeneratedAt) {
+  const today = istDayKey(now);
+  if (day < today) return true;
+  if (day > today) return false;
+
+  const generatedMs = typeof snapshotGeneratedAt === 'number'
+    ? snapshotGeneratedAt
+    : Date.parse(snapshotGeneratedAt);
+  if (!Number.isFinite(generatedMs)) return false;
+
+  const snapshotClock = istClock(generatedMs);
+  return snapshotClock.day > day ||
+    (snapshotClock.day === day && snapshotClock.minutes >= MARKET_CLOSE_IST_MINUTES);
 }
 
 /** Signed midpoint of an expected-move range like "+2.2% to +4.9%" or "±0.7%". */
@@ -172,10 +206,12 @@ function toHistoryRows(history) {
 }
 
 /**
- * Score every unevaluated entry against the first close strictly after its day.
- * Mutates the journal entries in place and returns the number newly scored.
+ * Score every unevaluated entry against the first *final* close strictly after
+ * its day. Mutates the journal entries in place and returns how many were newly
+ * scored. Today's bar is skipped until the snapshot proves the session closed,
+ * so a call is never resolved against a half-finished intraday price.
  */
-export function evaluateJournal(journal, history) {
+export function evaluateJournal(journal, history, { now = Date.now(), snapshotGeneratedAt = null } = {}) {
   const rows = toHistoryRows(history);
   if (rows.length === 0) return 0;
 
@@ -183,7 +219,7 @@ export function evaluateJournal(journal, history) {
   for (const entry of journal) {
     if (entry.evaluation || !Number.isFinite(entry.price) || entry.price <= 0) continue;
     const next = rows.find(r => r.day > entry.date);
-    if (!next) continue;
+    if (!next || !isSessionFinal(next.day, now, snapshotGeneratedAt)) continue;
 
     const realizedReturn = ((next.close - entry.price) / entry.price) * 100;
     const dir = realizedDirection(realizedReturn);
@@ -231,6 +267,10 @@ function markBackfilled(sessions) {
  * score against the real next close. Nothing is invented — every call is produced
  * by the same scoring path as the live prediction and resolved by a real price.
  * Rows are tagged `source: 'backtest'` so the UI can tell them apart from live ones.
+ *
+ * Current `globalEvents` are deliberately NOT replayed into past sessions: their
+ * timestamps describe today, so doing so would leak future information into the
+ * backtest. Backtest rows therefore use the momentum signal only.
  */
 export function backfillJournal(journal, history, model, { sessions = BACKFILL_SESSIONS } = {}) {
   const rows = toHistoryRows(history);
@@ -243,7 +283,7 @@ export function backfillJournal(journal, history, model, { sessions = BACKFILL_S
   for (let i = start; i < end; i++) {
     const prediction = computeLivePrediction({
       marketDepth: null,
-      events: globalEvents,
+      events: [],
       history: rows.slice(0, i + 1),
       adjustments: model
     });
@@ -338,7 +378,7 @@ function summarize(journal, model) {
 /** Load snapshot + history, journal today, score pending entries, retrain. */
 export async function runEngine({ prediction, price }) {
   purgeLegacyKeys();
-  await loadSnapshot();
+  const snapshot = await loadSnapshot();
   const history = getHistory('TATSILV.NS');
   const journal = loadJournal();
   const prevModel = loadModel();
@@ -354,7 +394,9 @@ export async function runEngine({ prediction, price }) {
   if (prediction?.hasData && Number.isFinite(price)) {
     recordPrediction(journal, prediction, price);
   }
-  const newlyScored = evaluateJournal(journal, history);
+  const newlyScored = evaluateJournal(journal, history, {
+    snapshotGeneratedAt: snapshot?.generatedAt ?? null
+  });
   const model = updateModel(journal, prevModel);
 
   saveJournal(journal);

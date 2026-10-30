@@ -1,4 +1,5 @@
 import { fetchResilient } from '../utils/fetchResilient';
+import { loadSnapshot, getMarketDepth } from './priceSnapshot.js';
 
 const GROWW_BASE = (typeof import.meta !== 'undefined' && import.meta.env?.DEV) ? '/groww' : 'https://www.groww.in';
 
@@ -10,13 +11,26 @@ export async function fetchMarketDepth(etfType) {
   const config = ETF_PAGES[etfType];
   if (!config) return null;
 
+  // CI bakes the Groww order book into prices.json because groww.in sends no
+  // CORS headers and the public relays are unreliable.
+  await loadSnapshot();
+  const snapshotted = getMarketDepth(`${config.symbol}.NS`);
+  if (snapshotted) {
+    return { ...snapshotted, source: snapshotted.source || 'Groww (CI snapshot)' };
+  }
+
   try {
     const response = await fetchResilient(`${GROWW_BASE}${config.path}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const html = await response.text();
 
+    // Groww lists several ETFs on one page; scope the match to this symbol so
+    // another fund's book is never shown under TATSILV.
+    const symbolIndex = html.indexOf(`"${config.symbol}":{`);
+    const scoped = symbolIndex >= 0 ? html.slice(symbolIndex) : html;
+
     const jsonPattern = /\{"close"[^}]*"cumulativeBuyQty":\d+[^}]*"cumulativeSellQty":\d+[^}]*\}/g;
-    const matches = html.match(jsonPattern) || [];
+    const matches = scoped.match(jsonPattern) || [];
 
     for (const match of matches) {
       try {

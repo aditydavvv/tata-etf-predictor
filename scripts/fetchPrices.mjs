@@ -55,6 +55,18 @@ const HISTORY_SYMBOLS = {
   'USDINR=X': { range: '5y', interval: '1d' }
 };
 
+/**
+ * Groww's order book is browser-blocked by CORS, so it is captured here and
+ * shipped inside prices.json. The page embeds a `livePriceData` map keyed by
+ * ticker; the ticker key matters because the page also carries peer ETFs.
+ */
+const GROWW_ETF = {
+  symbol: 'TATSILV.NS',
+  ticker: 'TATSILV',
+  name: 'Tata Silver ETF',
+  page: 'https://www.groww.in/etfs/tata-silver-exchange-traded-fund'
+};
+
 const round = (value, digits = 4) =>
   typeof value === 'number' && Number.isFinite(value)
     ? Number(value.toFixed(digits))
@@ -188,9 +200,68 @@ function buildHistory(result) {
   return { dates, open, high, low, close, volume };
 }
 
+/** Parse the Groww page's embedded order book for one ticker. */
+function parseGrowwMarketDepth(html, { ticker, symbol, name }) {
+  const match = html.match(new RegExp(`"${ticker}":\\{([^}]*)\\}`));
+  if (!match) return null;
+
+  let data;
+  try {
+    data = JSON.parse(`{${match[1]}}`);
+  } catch {
+    return null;
+  }
+
+  const buyers = Number(data.cumulativeBuyQty) || 0;
+  const sellers = Number(data.cumulativeSellQty) || 0;
+  const total = buyers + sellers;
+  if (!(total > 0)) return null;
+
+  const buyPct = (buyers / total) * 100;
+  const sellPct = (sellers / total) * 100;
+  const ratio = sellers > 0 ? buyers / sellers : buyers > 0 ? 99 : 0;
+
+  let sentiment;
+  if (ratio > 1.2) sentiment = 'strong-buyers';
+  else if (ratio > 1.05) sentiment = 'buyers';
+  else if (ratio > 0.95) sentiment = 'neutral';
+  else if (ratio > 0.8) sentiment = 'sellers';
+  else sentiment = 'strong-sellers';
+
+  return {
+    symbol,
+    ticker,
+    name,
+    buyers,
+    sellers,
+    total,
+    buyPct: round(buyPct, 1),
+    sellPct: round(sellPct, 1),
+    ratio: round(ratio, 2),
+    sentiment,
+    price: round(data.close, 4),
+    dayChange: round(data.dayChange, 4),
+    dayChangePerc: round(data.dayChangePerc, 3),
+    volume: Number.isFinite(data.volume) ? data.volume : null,
+    lastUpdated: new Date().toISOString(),
+    source: 'Groww'
+  };
+}
+
+async function fetchGrowwMarketDepth() {
+  const response = await fetch(GROWW_ETF.page, {
+    headers: { 'User-Agent': UA, Accept: 'text/html' },
+    signal: AbortSignal.timeout(20000)
+  });
+  if (!response.ok) throw new Error(`Groww HTTP ${response.status}`);
+  const html = await response.text();
+  return parseGrowwMarketDepth(html, GROWW_ETF);
+}
+
 async function collect() {
   const quotes = {};
   const history = {};
+  const marketDepth = {};
   const errors = {};
 
   for (const symbol of QUOTE_SYMBOLS) {
@@ -233,18 +304,28 @@ async function collect() {
     await sleep(250);
   }
 
-  return { quotes, history, errors };
+  // Depth is best-effort: a Groww hiccup must not fail the whole deploy.
+  try {
+    const depth = await fetchGrowwMarketDepth();
+    if (depth) marketDepth[depth.symbol] = depth;
+    else errors[`${GROWW_ETF.symbol}:depth`] = 'no order-book data';
+  } catch (error) {
+    errors[`${GROWW_ETF.symbol}:depth`] = error.message;
+  }
+
+  return { quotes, history, marketDepth, errors };
 }
 
 async function main() {
   const startedAt = Date.now();
-  const { quotes, history, errors } = await collect();
+  const { quotes, history, marketDepth, errors } = await collect();
 
   const snapshot = {
     generatedAt: new Date().toISOString(),
     provider: 'Yahoo Finance',
     quoteCount: Object.keys(quotes).length,
     historyCount: Object.keys(history).length,
+    ...(Object.keys(marketDepth).length > 0 ? { marketDepth } : {}),
     ...(Object.keys(errors).length > 0 ? { errors } : {}),
     quotes,
     history
@@ -258,6 +339,7 @@ async function main() {
     `prices.json written in ${Date.now() - startedAt}ms — ` +
       `${snapshot.quoteCount}/${QUOTE_SYMBOLS.length} quotes, ` +
       `${snapshot.historyCount}/${Object.keys(HISTORY_SYMBOLS).length} histories, ` +
+      `${Object.keys(marketDepth).length} order books, ` +
       `${(bytes / 1024).toFixed(1)} KiB`
   );
 

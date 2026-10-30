@@ -151,9 +151,9 @@ export default function PredictionAccuracyEngine({ stats, model, loading }) {
 
       <p className="pa-note">
         Rows tagged <span className="pa-src">BT</span> are a walk-forward backtest of the
-        same model over the last ~90 real sessions; untagged rows are live predictions.
-        Both resolve against the next real TATSILV close, and a move under ±0.15% counts
-        as flat.
+        price-momentum signal over the last ~90 real sessions (today's event list is not
+        replayed, to avoid look-ahead); untagged rows are live predictions. Both resolve
+        only against a final TATSILV close, and a move under ±0.15% counts as flat.
       </p>
     </section>
   );
