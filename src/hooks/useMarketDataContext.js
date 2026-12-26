@@ -1,5 +1,6 @@
-import { useContext } from 'react';
-import { MarketDataContext } from '../context/MarketDataContext.jsx';
+import { createContext, useContext } from 'react';
+
+export const MarketDataContext = createContext(null);
 
 export function useMarketDataContext() {
   const ctx = useContext(MarketDataContext);

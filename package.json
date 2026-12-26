@@ -8,6 +8,7 @@
     "build": "vite build",
     "fetch:prices": "node scripts/fetchPrices.mjs",
     "lint": "oxlint",
+    "test": "node --test",
     "preview": "vite preview"
   },
   "dependencies": {

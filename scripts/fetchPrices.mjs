@@ -200,17 +200,40 @@ function buildHistory(result) {
   return { dates, open, high, low, close, volume };
 }
 
-/** Parse the Groww page's embedded order book for one ticker. */
-function parseGrowwMarketDepth(html, { ticker, symbol, name }) {
-  const match = html.match(new RegExp(`"${ticker}":\\{([^}]*)\\}`));
+/** Read one object from Groww's embedded `livePriceData` map. */
+function readLivePriceEntry(html, key) {
+  const match = html.match(new RegExp(`"${key}":\\{([^}]*)\\}`));
   if (!match) return null;
-
-  let data;
   try {
-    data = JSON.parse(`{${match[1]}}`);
+    return JSON.parse(`{${match[1]}}`);
   } catch {
     return null;
   }
+}
+
+/**
+ * Parse the Groww page's embedded order book for one ticker.
+ *
+ * Groww publishes the same ETF twice in `livePriceData`: once under the BSE
+ * scrip code (with the actual cumulative buy/sell quantities) and once under
+ * the NSE ticker (where cumulativeBuyQty is currently 0). Use the scrip code
+ * from the page's ETF metadata first, and ignore one-sided rows when a real
+ * two-sided book is available.
+ */
+export function parseGrowwMarketDepth(html, { ticker, symbol, name }) {
+  const metaStart = html.indexOf(`"shortName":"${ticker}"`);
+  const meta = metaStart >= 0 ? html.slice(metaStart, metaStart + 1000).match(/"bseScriptCode":"(\d+)"/) : null;
+  const keys = [meta?.[1], ticker].filter(Boolean);
+
+  let data = null;
+  for (const key of keys) {
+    const entry = readLivePriceEntry(html, key);
+    if ((Number(entry?.cumulativeBuyQty) || 0) > 0 && (Number(entry?.cumulativeSellQty) || 0) > 0) {
+      data = entry;
+      break;
+    }
+  }
+  if (!data) return null;
 
   const buyers = Number(data.cumulativeBuyQty) || 0;
   const sellers = Number(data.cumulativeSellQty) || 0;
@@ -239,7 +262,7 @@ function parseGrowwMarketDepth(html, { ticker, symbol, name }) {
     sellPct: round(sellPct, 1),
     ratio: round(ratio, 2),
     sentiment,
-    price: round(data.close, 4),
+    price: round(data.ltp ?? data.close, 4),
     dayChange: round(data.dayChange, 4),
     dayChangePerc: round(data.dayChangePerc, 3),
     volume: Number.isFinite(data.volume) ? data.volume : null,
@@ -359,7 +382,9 @@ async function main() {
   console.log(`  TATAGOLD.NS ₹${quotes['TATAGOLD.NS'].price}`);
 }
 
-main().catch(error => {
-  console.error(error);
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(error => {
+    console.error(error);
+    process.exit(1);
+  });
+}

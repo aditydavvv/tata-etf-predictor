@@ -1,7 +1,5 @@
-import { createContext } from 'react';
 import { useMarketData } from '../hooks/useMarketData';
-
-export const MarketDataContext = createContext(null);
+import { MarketDataContext } from '../hooks/useMarketDataContext.js';
 
 export function MarketDataProvider({ children }) {
   const marketData = useMarketData();
